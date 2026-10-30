@@ -171,7 +171,13 @@ export class AIStatementExtractorService {
     return true;
   }
 
-  async extract(pdfPath: string): Promise<AIStatementResult> {
+  async extract(
+    pdfPath: string,
+    // Optional progress callback — fired after each card section's
+    // AI call completes. Used by the upload flow to feed the frontend
+    // progress bar. (completed, total) are integer counts.
+    onProgress?: (completed: number, total: number) => void,
+  ): Promise<AIStatementResult> {
     if (!this.isAvailable()) {
       throw new Error('AI statement extractor not configured (no API key)');
     }
@@ -200,13 +206,19 @@ export class AIStatementExtractorService {
       raw.statementDate?.getFullYear() ?? new Date().getFullYear();
 
     // Step 3 — extract every section in parallel with a concurrency cap.
+    // Each successful section bumps a shared counter; the onProgress
+    // callback fires after each so the caller can feed a progress bar.
     const start = Date.now();
+    const total = raw.sections.length;
+    let completed = 0;
     const cards = await this.mapWithConcurrency(
       raw.sections,
       this.CONCURRENCY,
       async (section) => {
         try {
           const rows = await this.extractSection(model, section, year);
+          completed += 1;
+          onProgress?.(completed, total);
           return {
             last4: section.last4,
             maskedNumber: section.maskedNumber,
@@ -221,6 +233,8 @@ export class AIStatementExtractorService {
           // Return the section with an empty row list rather than
           // failing the whole statement — statement-level fallback
           // will pick up the slack for this card.
+          completed += 1;
+          onProgress?.(completed, total);
           return {
             last4: section.last4,
             maskedNumber: section.maskedNumber,

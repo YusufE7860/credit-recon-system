@@ -467,6 +467,9 @@ export default function UploadPage() {
 
   // Progress messaging shown while background parse runs.
   const [statementProgress, setStatementProgress] = useState<string>('');
+  // Live percent for the progress bar (0..100). Separate from the
+  // text so the bar animates smoothly even when the message holds.
+  const [statementPercent, setStatementPercent] = useState<number>(0);
 
   async function uploadStatement() {
     if (!statementFile) {
@@ -476,7 +479,8 @@ export default function UploadPage() {
     setBusy(true);
     setError('');
     setSuccessMsg('');
-    setStatementProgress('Uploading file...');
+    setStatementProgress('Uploading file…');
+    setStatementPercent(2);
     const fd = new FormData();
     fd.append('file', statementFile);
     for (const [k, v] of Object.entries(statementMeta)) {
@@ -492,11 +496,14 @@ export default function UploadPage() {
         '/statements/upload',
         fd,
       );
-      setStatementProgress('File received — parsing with AI (this can take 1–2 minutes)...');
+      setStatementProgress('File received — starting AI extraction…');
+      setStatementPercent(5);
 
-      // Poll every 3 seconds, cap at 10 minutes just in case.
+      // Poll every 1.5 seconds for a snappy progress bar. The backend's
+      // in-memory progress tracker is cheap so we can hit it often.
+      // 10-minute cap guards against a hung backend.
       const startedAt = Date.now();
-      const POLL_MS = 3000;
+      const POLL_MS = 1500;
       const MAX_MS = 10 * 60 * 1000;
       let final: {
         status: string;
@@ -519,13 +526,27 @@ export default function UploadPage() {
             importedCount?: number;
             skippedCount?: number;
             errorMessage?: string | null;
+            progressPercent?: number;
+            progressMessage?: string | null;
           }>(`/statements/${created.id}/status`);
           if (status.status === 'PROCESSING') {
-            const secs = Math.round((now - startedAt) / 1000);
-            setStatementProgress(`Still parsing (${secs}s elapsed)…`);
+            // Backend reports a 0..100 percent + a human message. Clamp
+            // and fall back to a slow "still parsing" climb if the
+            // backend hasn't reported anything yet.
+            const live = status.progressPercent ?? 0;
+            setStatementPercent((prev) =>
+              live > prev ? live : Math.min(prev + 0.3, 90),
+            );
+            if (status.progressMessage) {
+              setStatementProgress(status.progressMessage);
+            } else {
+              const secs = Math.round((now - startedAt) / 1000);
+              setStatementProgress(`Processing (${secs}s elapsed)…`);
+            }
             continue;
           }
           final = status;
+          setStatementPercent(100);
           break;
         } catch (pollErr) {
           // Transient network hiccup — keep polling, don't crash the flow.
@@ -555,6 +576,7 @@ export default function UploadPage() {
     } finally {
       setBusy(false);
       setStatementProgress('');
+      setStatementPercent(0);
     }
   }
 
@@ -1008,12 +1030,27 @@ export default function UploadPage() {
                 re-uploading (which would trip the file-hash dedupe
                 anyway, but the message is still confusing). */}
             {busy && statementProgress && (
-              <div className="text-sm bg-amber-50 border border-amber-200 text-amber-900 p-3 rounded">
-                <p className="font-semibold flex items-center gap-2">
-                  <span className="inline-block w-3 h-3 border-2 border-amber-800 border-t-transparent rounded-full animate-spin" />
-                  {statementProgress}
-                </p>
-                <p className="text-xs mt-1 text-amber-800">
+              <div className="bg-white border border-gray-200 rounded-lg p-4">
+                {/* Status line + numeric percent */}
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-sm font-medium text-gray-800 flex items-center gap-2 min-w-0">
+                    {statementPercent < 100 && (
+                      <span className="inline-block w-3 h-3 border-2 border-orange-600 border-t-transparent rounded-full animate-spin flex-shrink-0" />
+                    )}
+                    <span className="truncate">{statementProgress}</span>
+                  </p>
+                  <p className="text-xs font-semibold text-gray-600 tabular-nums flex-shrink-0 ml-3">
+                    {Math.round(statementPercent)}%
+                  </p>
+                </div>
+                {/* Progress bar — animates smoothly between poll ticks */}
+                <div className="h-2 w-full bg-gray-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-orange-500 to-orange-600 transition-all duration-500 ease-out"
+                    style={{ width: `${Math.max(2, statementPercent)}%` }}
+                  />
+                </div>
+                <p className="text-xs text-gray-500 mt-2">
                   Please stay on this page. Large multi-card statements can take up to two minutes.
                 </p>
               </div>

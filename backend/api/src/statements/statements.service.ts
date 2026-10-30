@@ -107,6 +107,40 @@ interface NormalizedTxn {
 export class StatementsService {
   private readonly logger = new Logger(StatementsService.name);
 
+  // In-memory progress tracker — keyed by placeholder statement id,
+  // value is the live percent + human message. Lives only in process
+  // memory because:
+  //   1) a crash drops progress harmlessly (user just doesn't see bar
+  //      updates — the statement row still reflects final state)
+  //   2) 36-section updates would thrash the DB
+  //   3) progress is read-mostly-by-the-same-polling-client; no
+  //      cross-instance sync needed on single-node PM2.
+  // Cleaned up when the statement finishes (success or failure).
+  private readonly progressTracker = new Map<
+    string,
+    { percent: number; message: string; updatedAt: number }
+  >();
+
+  private setProgress(statementId: string, percent: number, message: string) {
+    this.progressTracker.set(statementId, {
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      message,
+      updatedAt: Date.now(),
+    });
+  }
+
+  private clearProgress(statementId: string) {
+    this.progressTracker.delete(statementId);
+  }
+
+  getLiveProgress(
+    statementId: string,
+  ): { percent: number; message: string } | null {
+    const v = this.progressTracker.get(statementId);
+    if (!v) return null;
+    return { percent: v.percent, message: v.message };
+  }
+
   constructor(
     private prisma: PrismaService,
     private pdfParser: PdfParserService,
@@ -127,6 +161,10 @@ export class StatementsService {
   // rather than Transactions.
   private async parseStatementSmart(
     filePath: string,
+    // Optional progress callback. Called with a 0..1 fraction + a
+    // human-readable sub-step. The caller (processPdfInBackground)
+    // wraps that into whole-pipeline percent updates.
+    onProgress?: (fraction: number, message: string) => void,
   ): Promise<{
     parsed: ParsedStatement;
     advances: Array<{
@@ -139,7 +177,15 @@ export class StatementsService {
   }> {
     if (this.aiStatement.isAvailable()) {
       try {
-        const ai = await this.aiStatement.extract(filePath);
+        const ai = await this.aiStatement.extract(
+          filePath,
+          (done, total) => {
+            onProgress?.(
+              done / Math.max(1, total),
+              `Reading card section ${done} of ${total}…`,
+            );
+          },
+        );
         this.logger.log(
           `AI statement extraction: ${ai.cards.length} card sections, confidence ${(ai.confidence * 100).toFixed(0)}%`,
         );
@@ -563,7 +609,16 @@ export class StatementsService {
       if (!owned) return { id: statement.id, status: 'FORBIDDEN' as const };
     }
 
-    return statement;
+    // Fold live progress (if we have any) onto the response so the
+    // frontend's progress bar reflects the current sub-step. Only
+    // meaningful while status === PROCESSING; terminal states can
+    // ignore the fields.
+    const live = this.getLiveProgress(statement.id);
+    return {
+      ...statement,
+      progressPercent: live?.percent ?? (statement.status === 'COMPLETED' ? 100 : 0),
+      progressMessage: live?.message ?? null,
+    };
   }
 
   async getById(id: string, currentUser?: JwtUser) {
@@ -921,43 +976,79 @@ export class StatementsService {
     uploaderId: string,
   ) {
     try {
-      // Reuse the existing PDF processor. It creates its OWN statement
-      // row, which we then need to consolidate — cleanest approach is
-      // to run it and then re-parent everything to our placeholder id.
-      // Simpler alternative: delete the placeholder, let the processor
-      // create the real one. We use the simpler alternative here.
-      await this.prisma.statement.delete({ where: { id: statementId } });
-      await this.createFromPdfUpload(file, meta, uploaderId);
-      this.logger.log(
-        `Background processing completed (original placeholder ${statementId} replaced by real statement)`,
+      this.setProgress(statementId, 5, 'Reading PDF…');
+      // Run the parse. createFromPdfUpload creates its own statement
+      // row and attaches transactions / advances / recon to it. We
+      // DON'T delete the placeholder first — if we did, the frontend's
+      // polling loop would see NOT_FOUND for the gap between delete
+      // and the new row being inserted and bail with the "statement
+      // disappeared" error the user is seeing.
+      // Pass the placeholder id in so the parser can report per-card
+      // AI progress through to our in-memory tracker.
+      const real = await this.createFromPdfUpload(
+        file,
+        meta,
+        uploaderId,
+        statementId,
       );
-    } catch (err) {
-      // Restore a failed row so the frontend polling gets an answer.
-      // We can't re-create by the same UUID after delete, so we make
-      // a new record marked FAILED that shares the fileHash — the
-      // frontend's initial poll knows the original id but the failed
-      // row will be visible to admins in the statements list too.
-      this.logger.error(
-        `PDF background processing FAILED: ${(err as Error).message}`,
-      );
-      // Best-effort re-create so the placeholder id stays queryable.
-      try {
-        await this.prisma.statement.create({
+
+      this.setProgress(statementId, 80, 'Saving transactions and advances…');
+
+      // Consolidate: re-parent everything from the real row to the
+      // placeholder id (which is what the frontend has been polling),
+      // copy over the parsed metadata, then delete the real row. One
+      // DB transaction so a failure doesn't leave orphans.
+      await this.prisma.$transaction(async (tx) => {
+        await tx.transaction.updateMany({
+          where: { statementId: real.id },
+          data: { statementId },
+        });
+        await tx.cardAdvance.updateMany({
+          where: { statementId: real.id },
+          data: { statementId },
+        });
+        await tx.statement.update({
+          where: { id: statementId },
           data: {
-            id: statementId,
-            statementName:
-              meta.statementName?.trim() || nameFromFilename(file.originalname),
-            filePath: path.basename(file.path),
-            importedCount: 0,
-            skippedCount: 0,
-            status: 'FAILED',
-            errorMessage: (err as Error).message.slice(0, 500),
-            userId: uploaderId,
+            statementName: real.statementName,
+            bankName: real.bankName,
+            periodStart: real.periodStart,
+            periodEnd: real.periodEnd,
+            filePath: real.filePath,
+            importedCount: real.importedCount,
+            skippedCount: real.skippedCount,
+            status: 'COMPLETED',
+            errorMessage: null,
           },
         });
-      } catch (recreateErr) {
+        await tx.statement.delete({ where: { id: real.id } });
+      });
+      this.setProgress(statementId, 100, 'Done');
+      // Keep the "100%" visible briefly so the frontend polling loop
+      // sees it before we clear — then release the memory on a timer.
+      setTimeout(() => this.clearProgress(statementId), 15000);
+      this.logger.log(
+        `Background processing completed: placeholder ${statementId} updated in-place (consolidated from ${real.id})`,
+      );
+    } catch (err) {
+      this.setProgress(statementId, 100, `Failed: ${(err as Error).message.slice(0, 100)}`);
+      setTimeout(() => this.clearProgress(statementId), 15000);
+      this.logger.error(
+        `PDF background processing FAILED for ${statementId}: ${(err as Error).message}`,
+      );
+      // Flip the placeholder to FAILED instead of deleting it — the
+      // frontend's poll needs a row to query by id.
+      try {
+        await this.prisma.statement.update({
+          where: { id: statementId },
+          data: {
+            status: 'FAILED',
+            errorMessage: (err as Error).message.slice(0, 500),
+          },
+        });
+      } catch (updateErr) {
         this.logger.error(
-          `Could not persist FAILED row for ${statementId}: ${(recreateErr as Error).message}`,
+          `Could not mark ${statementId} as FAILED: ${(updateErr as Error).message}`,
         );
       }
     }
@@ -975,10 +1066,25 @@ export class StatementsService {
     file: Express.Multer.File,
     meta: UploadStatementMeta,
     uploaderId: string,
+    // Optional id used ONLY for progress reporting back to the
+    // in-memory tracker. The actual Statement row still gets created
+    // inside createFromPdfUpload; the async wrapper consolidates it
+    // onto the placeholder afterwards.
+    progressReporterStatementId?: string,
   ) {
     // AI first, regex fallback. `advances` is a list of AI-classified
     // ADVANCE rows that need CardAdvance records (not Transactions).
-    const { parsed, advances, source } = await this.parseStatementSmart(file.path);
+    // The AI parser's own section-by-section progress gets rolled up
+    // into the pipeline's 15–75% band.
+    const { parsed, advances, source } = await this.parseStatementSmart(
+      file.path,
+      (fraction, message) => {
+        if (!progressReporterStatementId) return;
+        // AI section progress occupies pipeline 15% → 75%.
+        const percent = 15 + fraction * 60;
+        this.setProgress(progressReporterStatementId, percent, message);
+      },
+    );
     this.logger.log(
       `Statement parsed via ${source}: ${parsed.cards.length} cards, ${advances.length} advance(s)`,
     );
