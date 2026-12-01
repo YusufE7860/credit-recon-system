@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SettingsService } from '../settings/settings.service';
 import type { Currency } from './currency.service';
+import { reconcileInvoiceAmounts } from './invoice-amounts.util';
 
 // Mime types Claude vision can read directly.
 const SUPPORTED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
@@ -95,9 +96,26 @@ This input could be ANY of the following. Adapt accordingly:
 - supplier: the actual issuing business — READ FROM THE LOGO OR HEADER at the top of the receipt. On thermal restaurant slips the store name is typically the big text or logo at the very top (e.g. "Mochachos", "Nando's", "Steers"). The branch/location is usually printed below it in smaller text (e.g. "Preller Square", "Sandton City"). Join them: "Mochachos Preller Square". Do NOT read supplier from customer names, cashier names, or receipt body text.
 - invoiceNumber: must contain at least one digit. Never return the words "number", "invoice", "receipt", "reference", "till", "cashier" themselves.
 - invoiceDate: convert anything (1 Apr 2026, April 1, 2026, 01/04/2026, 2026-04-01) to ISO YYYY-MM-DD. Prefer "Date of issue" / "Invoice date" / "Issued" / "Receipt date" over "Due date" / "Period" / "Valid until".
-- total: THE FINAL AMOUNT PAID — the SINGLE largest figure at the BOTTOM of the receipt, usually labelled "TOTAL", "PAYMENT", "AMOUNT DUE", "AMOUNT PAID", "GRAND TOTAL", "CREDIT CARDS", "CARD PAYMENT" or "NET TOTAL". NEVER pick a per-item line amount (e.g. "1 MexStrp 79.90"). NEVER pick the subtotal or a mid-slip line. If both "SUBTOTAL" and "TOTAL" are present, TOTAL wins. If a line reads "TOTAL: 213.60" and another line reads "79.90", 213.60 is the answer. Numeric only, no currency symbol.
-- subtotal: amount before VAT. Null if the receipt only shows the inclusive total.
-- vat: the VAT/tax amount (a Rand value, not a percentage). Zero if no VAT shown. Null if uncertain. On SA slips it's often labelled "VAT", "VAT TTL", "15% VAT", or "TAX".
+- total: THE FINAL AMOUNT THE CUSTOMER PAID — specifically the amount that will appear on their credit-card / bank statement. This is what gets reconciled against the bank transaction, so getting it right matters more than any other field.
+
+  THE GOLDEN RULE: whatever equals the "Payment", "Card Payment", "Tendered", "Paid", or "Amount Paid" line is the total. On SA restaurant / fast-food slips the "Payment" amount is what was charged to the card. If the slip shows "Payment R 349.60", then total = 349.60, full stop.
+
+  LABEL CONFUSION — South African thermal slips frequently mis-label:
+    - Some slips call the inclusive total "SUBTOTAL" and the pre-VAT amount "NET TOTAL" or "EX VAT". Example: Burger King / KFC often print "Subtotal R 349.60, 45.60 VAT 15%, Net Total R 304.00". Here 349.60 is the real total and 304.00 is the pre-VAT amount — DO NOT pick 304.00 as total.
+    - Some slips call the inclusive total "GRAND TOTAL" and the pre-VAT "SUBTOTAL".
+    - Some use "TOTAL" for the inclusive amount (normal case).
+
+  How to pick correctly when labels are ambiguous:
+    1. Find the "Payment" / "Tendered" / "Card" / "Change Due" block near the bottom. The amount paid is the total.
+    2. If there's a "Change Due R 0.00" line, the amount immediately above it on the Payment line is the total.
+    3. If no explicit Payment line exists, the LARGEST amount labelled Subtotal/Total/Amount Due at the bottom is the total.
+    4. If both "Subtotal" and "Net Total" appear with VAT between them, the LARGER of the two is the total (that's the inclusive amount).
+
+  NEVER pick a per-item line amount (e.g. "1 MexStrp 79.90"). Numeric only, no currency symbol.
+
+- subtotal: amount BEFORE VAT. On a slip with "Subtotal 349.60 / VAT 45.60 / Net Total 304.00", subtotal = 304.00 (the smaller figure, matching the pre-VAT definition). On a slip with "Subtotal 304.00 / VAT 45.60 / Total 349.60", subtotal = 304.00 (same thing, normal labelling). The rule: subtotal + vat = total, always. If your extracted numbers don't satisfy this equation (within R 1), re-read — you've likely swapped total and subtotal.
+
+- vat: the VAT/tax amount (a Rand value, not a percentage). On the Burger King-style slip the VAT is often printed INLINE with the subtotal line as "45.60 VAT 15%" — pick out the Rand value (45.60), ignore the "15%". Zero if no VAT shown. Null if uncertain. On SA slips it's often labelled "VAT", "VAT TTL", "15% VAT", "TAX", or shown as a sub-line of the subtotal.
 - currency: default ZAR ONLY when the receipt clearly looks South African (Rand symbol, .co.za supplier, ZA address). Otherwise infer from symbols/codes.
 - confidence: be honest.
   - 0.95+: clean digital invoice, all fields obvious.
@@ -298,10 +316,28 @@ export class AIInvoiceExtractorService {
     const invoiceDate = parsed.invoiceDate
       ? this.parseISO(parsed.invoiceDate as string)
       : null;
-    const total = typeof parsed.total === 'number' ? parsed.total : null;
-    const subtotal = typeof parsed.subtotal === 'number' ? parsed.subtotal : null;
-    const vat = typeof parsed.vat === 'number' ? parsed.vat : null;
+    const rawTotal = typeof parsed.total === 'number' ? parsed.total : null;
+    const rawSubtotal = typeof parsed.subtotal === 'number' ? parsed.subtotal : null;
+    const rawVat = typeof parsed.vat === 'number' ? parsed.vat : null;
     const currency = this.coerceCurrency(parsed.currency);
+
+    // Every amount triple goes through the shared reconciler which
+    // enforces subtotal + vat = total. See invoice-amounts.util.ts
+    // for the catalogue of patterns it heals (Burger King label
+    // swaps, missing fields, impossible VAT, etc.).
+    const reconciled = reconcileInvoiceAmounts({
+      total: rawTotal,
+      subtotal: rawSubtotal,
+      vat: rawVat,
+    });
+    if (reconciled.corrected) {
+      this.logger.warn(
+        `AI extractor amount correction (${reconciled.correctionKind}): raw total=${rawTotal} subtotal=${rawSubtotal} vat=${rawVat} → final total=${reconciled.total} subtotal=${reconciled.subtotal} vat=${reconciled.vat}`,
+      );
+    }
+    const total = reconciled.total;
+    const subtotal = reconciled.subtotal;
+    const vat = reconciled.vat;
     const confidence =
       typeof parsed.confidence === 'number'
         ? Math.max(0, Math.min(1, parsed.confidence))

@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { CurrencyService, Currency } from './currency.service';
+import { reconcileInvoiceAmounts } from './invoice-amounts.util';
 
 // Structured fields we attempt to extract from invoice OCR text.
 // Every field is optional because parsing might fail. A 'null' means
@@ -36,12 +37,28 @@ export class InvoiceParserService {
       .filter((l) => l.length > 0);
 
     const currency = this.currencyService.detect(rawText);
-    const total = this.extractTotal(lines);
-    const vat = this.extractVat(lines);
-    const subtotal = this.extractSubtotal(lines);
+    const rawTotal = this.extractTotal(lines);
+    const rawVat = this.extractVat(lines);
+    const rawSubtotal = this.extractSubtotal(lines);
     const invoiceNumber = this.extractInvoiceNumber(lines);
     const invoiceDate = this.extractDate(lines);
     const supplier = this.extractSupplier(lines);
+
+    // Enforce subtotal + vat = total via the shared helper.
+    // See invoice-amounts.util.ts for the catalogue of patterns.
+    const reconciled = reconcileInvoiceAmounts({
+      total: rawTotal,
+      subtotal: rawSubtotal,
+      vat: rawVat,
+    });
+    if (reconciled.corrected) {
+      this.logger.warn(
+        `Regex parser amount correction (${reconciled.correctionKind}): raw total=${rawTotal} subtotal=${rawSubtotal} vat=${rawVat} → final total=${reconciled.total} subtotal=${reconciled.subtotal} vat=${reconciled.vat}`,
+      );
+    }
+    const total = reconciled.total;
+    const subtotal = reconciled.subtotal;
+    const vat = reconciled.vat;
 
     const parsed: ParsedInvoice = {
       supplier,

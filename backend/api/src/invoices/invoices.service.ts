@@ -11,6 +11,7 @@ import { OcrService } from '../ocr/ocr.service';
 import { InvoiceParserService } from '../ocr/invoice-parser.service';
 import { CurrencyService } from '../ocr/currency.service';
 import type { Currency } from '../ocr/currency.service';
+import { reconcileInvoiceAmounts } from '../ocr/invoice-amounts.util';
 import { AIInvoiceExtractorService } from '../ocr/ai-extractor.service';
 import { ReconciliationService } from '../reconciliation/reconciliation.service';
 import { Inject, forwardRef as injectForwardRef } from '@nestjs/common';
@@ -407,11 +408,30 @@ export class InvoicesService {
     const finalInvoiceDate = meta.invoiceDate
       ? new Date(meta.invoiceDate)
       : (parsedInvoiceDate ?? new Date());
-    const finalTotal =
-      meta.total !== undefined ? parseFloat(meta.total) : (parsedTotal ?? 0);
-    const finalSubtotal = parsedSubtotal ?? 0;
-    const finalVat =
-      meta.vat !== undefined ? parseFloat(meta.vat) : (parsedVat ?? 0);
+    // Resolve amounts with precedence: user-supplied meta > OCR > 0.
+    // Then run the result through the shared reconciler so even a
+    // user-typed override must satisfy subtotal + vat = total before
+    // we persist it. This closes the door on every write path — AI,
+    // regex, manual meta, and the later admin/owner update — all
+    // route through the same invariant check.
+    const prelimTotal =
+      meta.total !== undefined ? parseFloat(meta.total) : parsedTotal;
+    const prelimSubtotal = parsedSubtotal;
+    const prelimVat =
+      meta.vat !== undefined ? parseFloat(meta.vat) : parsedVat;
+    const reconciledCreate = reconcileInvoiceAmounts({
+      total: prelimTotal,
+      subtotal: prelimSubtotal,
+      vat: prelimVat,
+    });
+    if (reconciledCreate.corrected) {
+      this.logger.warn(
+        `Invoice upload amount correction (${reconciledCreate.correctionKind}): raw total=${prelimTotal} subtotal=${prelimSubtotal} vat=${prelimVat} → final total=${reconciledCreate.total} subtotal=${reconciledCreate.subtotal} vat=${reconciledCreate.vat}`,
+      );
+    }
+    const finalTotal = reconciledCreate.total ?? 0;
+    const finalSubtotal = reconciledCreate.subtotal ?? 0;
+    const finalVat = reconciledCreate.vat ?? 0;
     // Manual currency override beats parser auto-detection.
     // We trust the dropdown value; the union narrows it.
     const finalCurrency = (
@@ -886,6 +906,48 @@ export class InvoicesService {
         });
       }
 
+      // Shared amount invariant check — subtotal + vat must equal total.
+      // Applied to every write path so manual edits can't persist an
+      // internally inconsistent triple. The helper either leaves the
+      // values alone or heals a recognised swap/missing-field pattern.
+      // See invoice-amounts.util.ts.
+      let correctedTotal = input.total;
+      let correctedSubtotal = input.subtotal;
+      let correctedVat = input.vat;
+      if (editingAmounts) {
+        const reconciled = reconcileInvoiceAmounts({
+          // Merge input over existing invoice so partial edits still
+          // reconcile against untouched fields (e.g. user sets only
+          // total — subtotal + vat get derived).
+          total: input.total ?? invoice.total ?? null,
+          subtotal: input.subtotal ?? invoice.subtotal ?? null,
+          vat: input.vat ?? invoice.vat ?? null,
+        });
+        if (reconciled.corrected) {
+          this.logger.warn(
+            `Invoice ${id} manual edit corrected (${reconciled.correctionKind}): raw total=${input.total} subtotal=${input.subtotal} vat=${input.vat} → final total=${reconciled.total} subtotal=${reconciled.subtotal} vat=${reconciled.vat}`,
+          );
+        }
+        // Only emit the corrected value for the fields the user actually
+        // touched — a user who only submitted "total" shouldn't suddenly
+        // see subtotal/vat changed on their row as a side-effect of
+        // another unrelated update.
+        correctedTotal =
+          input.total !== undefined ? reconciled.total ?? undefined : undefined;
+        correctedSubtotal =
+          input.subtotal !== undefined
+            ? reconciled.subtotal ?? undefined
+            : undefined;
+        correctedVat =
+          input.vat !== undefined ? reconciled.vat ?? undefined : undefined;
+        // If the triple was corrected and the user only touched one
+        // field, still back-fill the OTHER two so the invariant holds.
+        if (reconciled.corrected && input.total !== undefined) {
+          correctedSubtotal = reconciled.subtotal ?? undefined;
+          correctedVat = reconciled.vat ?? undefined;
+        }
+      }
+
       // When amount fields change, recompute totalZAR at the invoice's
       // historical rate. If a new invoiceDate was also supplied use
       // that (dates match order the accountant's mental model), else
@@ -896,13 +958,13 @@ export class InvoicesService {
         const effectiveDate = input.invoiceDate
           ? new Date(input.invoiceDate)
           : invoice.invoiceDate;
-        // Prisma types `currency` as `string`, but the FX helper
-        // expects the narrower `Currency` union. Cast — if the DB
-        // contains an unsupported code the helper falls back to the
-        // configured default rate, so a mislabelled invoice can never
-        // break this code path.
+        // Use the RECONCILED total so FX conversion operates on the
+        // corrected value — avoids a totalZAR that's out of sync with
+        // the healed total (e.g. when the user typed subtotal in
+        // total's field and the helper swapped them).
+        const totalForFx = correctedTotal ?? input.total;
         const { amount, rate } = await this.currency.toZARAtDate(
-          input.total,
+          totalForFx,
           invoice.currency as Currency,
           effectiveDate,
         );
@@ -961,11 +1023,11 @@ export class InvoicesService {
             ? new Date(input.invoiceDate)
             : undefined,
           // Amount overrides — nullable so callers can pass undefined
-          // to leave them untouched. Recomputed totalZAR flows through
-          // so downstream matching uses the corrected figure.
-          total: input.total,
-          vat: input.vat,
-          subtotal: input.subtotal,
+          // to leave them untouched. Values here come from the invariant
+          // reconciler so subtotal + vat always equals total.
+          total: correctedTotal,
+          vat: correctedVat,
+          subtotal: correctedSubtotal,
           totalZAR: newTotalZAR,
           exchangeRate: newExchangeRate,
           // Clear requiresReview when the human edits supplier/number/date
