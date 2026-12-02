@@ -71,19 +71,42 @@ export function reconcileInvoiceAmounts(
       return { ...input, corrected: false, correctionKind: 'none' };
     }
     // B2: classic SWAP pattern — "Subtotal" on the receipt was really
-    // the inclusive amount (Burger King / KFC style). Detect by
-    // subtotal > total AND subtotal ≈ total + vat.
-    if (
-      subtotal > total &&
-      Math.abs(subtotal - (total + vat)) <= EQUALITY_TOLERANCE
-    ) {
-      return {
-        total: subtotal,
-        subtotal: total,
-        vat,
-        corrected: true,
-        correctionKind: 'swap-total-subtotal',
-      };
+    // the inclusive amount (Burger King / KFC style). Two variants we
+    // accept:
+    //   B2a — strict: subtotal > total AND subtotal ≈ total + vat
+    //         (the AI returned the correct VAT too, just swapped the
+    //         other two values)
+    //   B2b — VAT-aware: subtotal > total AND (subtotal - total) ≈
+    //         15% of total. This catches the common case where the AI
+    //         also got the VAT wrong (returned a slightly off value),
+    //         so B2a's strict identity check fails — but the two
+    //         amounts themselves still exhibit the classic pre-vs-post
+    //         VAT relationship. In that case we trust subtotal as the
+    //         real inclusive total, treat total as the pre-VAT amount,
+    //         and recompute VAT fresh from the SA 15% rate.
+    if (subtotal > total) {
+      if (Math.abs(subtotal - (total + vat)) <= EQUALITY_TOLERANCE) {
+        return {
+          total: subtotal,
+          subtotal: total,
+          vat,
+          corrected: true,
+          correctionKind: 'swap-total-subtotal',
+        };
+      }
+      const impliedVat = subtotal - total;
+      const expectedVat = total * SA_VAT_RATE;
+      // Within 2% of 15%-of-total catches typical cent rounding on the
+      // receipt + any R-level sloppiness in the AI's extracted vat value.
+      if (Math.abs(impliedVat - expectedVat) <= Math.max(0.5, total * 0.02)) {
+        return {
+          total: subtotal,
+          subtotal: total,
+          vat: round2(impliedVat),
+          corrected: true,
+          correctionKind: 'swap-total-subtotal',
+        };
+      }
     }
     // B3: VAT looks garbage (not ~15% of subtotal AND not ~15/115 of
     // total). Recompute from the numbers that make sense.

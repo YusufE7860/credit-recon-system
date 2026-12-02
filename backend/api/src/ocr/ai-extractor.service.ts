@@ -95,7 +95,24 @@ This input could be ANY of the following. Adapt accordingly:
 
 - supplier: the actual issuing business — READ FROM THE LOGO OR HEADER at the top of the receipt. On thermal restaurant slips the store name is typically the big text or logo at the very top (e.g. "Mochachos", "Nando's", "Steers"). The branch/location is usually printed below it in smaller text (e.g. "Preller Square", "Sandton City"). Join them: "Mochachos Preller Square". Do NOT read supplier from customer names, cashier names, or receipt body text.
 - invoiceNumber: must contain at least one digit. Never return the words "number", "invoice", "receipt", "reference", "till", "cashier" themselves.
-- invoiceDate: convert anything (1 Apr 2026, April 1, 2026, 01/04/2026, 2026-04-01) to ISO YYYY-MM-DD. Prefer "Date of issue" / "Invoice date" / "Issued" / "Receipt date" over "Due date" / "Period" / "Valid until".
+- invoiceDate: convert anything to ISO YYYY-MM-DD. Prefer "Date of issue" / "Invoice date" / "Issued" / "Receipt date" over "Due date" / "Period" / "Valid until".
+
+  **DATE INTERPRETATION RULES — this is critical:**
+
+  This is a SOUTH AFRICAN app. Default locale is **en-ZA**, so ambiguous slash dates are **DD/MM/YYYY**.
+
+  Priority:
+  1. **Unambiguous formats — use directly:**
+     - ISO: "2026-11-10" → 10 November 2026
+     - With month name: "10 Nov 2026" / "Nov 10 2026" / "10-Nov-26" / "10 November 2026" → month name resolves ambiguity
+     - Day > 12: "15/03/2026" or "03/15/2026" — "15" can only be a day, so this is 15 March 2026
+
+  2. **Ambiguous slash dates ("10/11/26", "02/03/2026"): default to DD/MM/YYYY** unless the context message above provides an "expected date window" — in that case pick the interpretation that falls inside the window.
+
+  3. **Sanity checks:**
+     - Date MUST NOT be in the future (receipts for already-spent money cannot be dated tomorrow).
+     - If the date falls far outside the expected window from the context message, re-read the receipt.
+     - Year < 2000 or > current year + 1 is almost certainly wrong.
 - total: THE FINAL AMOUNT THE CUSTOMER PAID — specifically the amount that will appear on their credit-card / bank statement. This is what gets reconciled against the bank transaction, so getting it right matters more than any other field.
 
   THE GOLDEN RULE: whatever equals the "Payment", "Card Payment", "Tendered", "Paid", or "Amount Paid" line is the total. On SA restaurant / fast-food slips the "Payment" amount is what was charged to the card. If the slip shows "Payment R 349.60", then total = 349.60, full stop.
@@ -150,7 +167,17 @@ export class AIInvoiceExtractorService {
   // (Sonnet by default — slower but more accurate on messy receipts).
   //
   // Throws on hard failure; caller falls back to tesseract / pdf-parse.
-  async extract(filePath: string, mimeType: string): Promise<AIExtractedInvoice> {
+  async extract(
+    filePath: string,
+    mimeType: string,
+    // Optional context passed from the upload flow. When set, the AI
+    // knows which date window the invoice is expected to fall in
+    // (e.g. the current active statement's period) and uses that to
+    // disambiguate DD/MM vs MM/DD on ambiguous slash dates. The
+    // post-processing step also checks against this window and swaps
+    // if the parsed date lands far outside while the swap lands inside.
+    expectedDateWindow?: { from: Date; to: Date } | null,
+  ): Promise<AIExtractedInvoice> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
       throw new Error('AI extractor: ANTHROPIC_API_KEY not configured');
@@ -190,7 +217,12 @@ export class AIInvoiceExtractorService {
       'claude-haiku-4-5-20251001',
     );
 
-    const primary = await this.runExtraction(primaryModel, fileBlock, filePath);
+    const primary = await this.runExtraction(
+      primaryModel,
+      fileBlock,
+      filePath,
+      expectedDateWindow,
+    );
 
     // Decide if we need to escalate. Two triggers:
     //   1) AI's own confidence is below the configured threshold
@@ -224,7 +256,12 @@ export class AIInvoiceExtractorService {
     );
 
     try {
-      const fallback = await this.runExtraction(fallbackModel, fileBlock, filePath);
+      const fallback = await this.runExtraction(
+        fallbackModel,
+        fileBlock,
+        filePath,
+        expectedDateWindow,
+      );
       // Pick whichever has higher confidence AND more critical fields.
       const fallbackBetter =
         fallback.confidence > primary.confidence ||
@@ -244,8 +281,27 @@ export class AIInvoiceExtractorService {
     model: string,
     fileBlock: Anthropic.ContentBlockParam,
     filePath: string,
+    expectedDateWindow?: { from: Date; to: Date } | null,
   ): Promise<AIExtractedInvoice> {
     const start = Date.now();
+    // Build the user-turn text. When the upload flow told us which
+    // date window this invoice is expected to fall in (the active
+    // statement period), include it as a strong disambiguation hint
+    // — far more reliable than guessing "is this a US vendor" from
+    // the supplier name.
+    const todayIso = new Date().toISOString().slice(0, 10);
+    let instruction = `Extract the invoice/receipt fields.\n\nTODAY'S DATE: ${todayIso}. The invoice MUST NOT be dated after today.`;
+    if (expectedDateWindow) {
+      const from = expectedDateWindow.from.toISOString().slice(0, 10);
+      const to = expectedDateWindow.to.toISOString().slice(0, 10);
+      instruction +=
+        `\n\nEXPECTED DATE WINDOW for this invoice: ${from} to ${to}. ` +
+        `This is the current statement cycle the invoice is being matched against. ` +
+        `If the receipt has an AMBIGUOUS slash date like "10/11/26" or "02/03/26" (both numbers ≤ 12), ` +
+        `choose the interpretation that falls INSIDE this window. ` +
+        `If both interpretations fall inside the window, default to DD/MM. ` +
+        `If neither fits, extract your best DD/MM guess but set confidence ≤ 0.6 so an admin reviews.`;
+    }
     const response = await this.client!.messages.create({
       model,
       max_tokens: 1024,
@@ -253,10 +309,7 @@ export class AIInvoiceExtractorService {
       messages: [
         {
           role: 'user',
-          content: [
-            fileBlock,
-            { type: 'text', text: 'Extract the invoice/receipt fields.' },
-          ],
+          content: [fileBlock, { type: 'text', text: instruction }],
         },
       ],
     });
@@ -266,7 +319,7 @@ export class AIInvoiceExtractorService {
     this.logger.log(
       `AI extraction (${model}): ${durationMs}ms, ${response.usage.input_tokens} in / ${response.usage.output_tokens} out tokens`,
     );
-    return this.parseResponse(rawText, filePath);
+    return this.parseResponse(rawText, filePath, expectedDateWindow);
   }
 
   // ---------- Private helpers ----------
@@ -282,7 +335,11 @@ export class AIInvoiceExtractorService {
 
   // Parse Claude's JSON response into our typed shape. Robust to a few
   // common deviations from the prompt (markdown fences, leading prose).
-  private parseResponse(raw: string, filePath: string): AIExtractedInvoice {
+  private parseResponse(
+    raw: string,
+    filePath: string,
+    expectedDateWindow?: { from: Date; to: Date } | null,
+  ): AIExtractedInvoice {
     let cleaned = raw.trim();
 
     // Strip markdown fences if Claude returned them despite instructions.
@@ -313,9 +370,71 @@ export class AIInvoiceExtractorService {
     const supplier = typeof parsed.supplier === 'string' ? parsed.supplier : null;
     const invoiceNumber =
       typeof parsed.invoiceNumber === 'string' ? parsed.invoiceNumber : null;
-    const invoiceDate = parsed.invoiceDate
+    let invoiceDate = parsed.invoiceDate
       ? this.parseISO(parsed.invoiceDate as string)
       : null;
+
+    // Date sanity + cycle-aware swap heuristic.
+    //
+    // Three checks in order:
+    //   1. Reject future dates. Receipts for already-spent money
+    //      cannot be dated tomorrow. If the swap heals this, use it.
+    //   2. If an expectedDateWindow is provided (the active statement
+    //      cycle from the upload flow) and the parsed date lands
+    //      WAY outside it, see if the DD↔MM swap lands INSIDE. If so,
+    //      prefer the swap.
+    //   3. If neither interpretation fits the expected window but at
+    //      least one is non-future, keep the AI's original answer and
+    //      let the caller flag it for review.
+    if (invoiceDate) {
+      const today = new Date();
+      today.setHours(23, 59, 59, 999);
+      const day = invoiceDate.getDate();
+      const month = invoiceDate.getMonth(); // 0-indexed
+      const swappable = day <= 12 && month + 1 <= 31;
+      const swapped = swappable
+        ? new Date(invoiceDate.getFullYear(), day - 1, month + 1)
+        : null;
+
+      // Scoring helper: how well does a date fit the expected window?
+      // 0 = perfect fit (inside window), otherwise days-outside as a
+      // positive distance. Past-but-reasonable dates score lower than
+      // future dates (which we treat as invalid).
+      const score = (d: Date): number => {
+        if (d > today) return 1e9; // future is near-infinitely bad
+        if (!expectedDateWindow) return 0; // no window = any past date is fine
+        if (d >= expectedDateWindow.from && d <= expectedDateWindow.to) {
+          return 0;
+        }
+        if (d < expectedDateWindow.from) {
+          return (expectedDateWindow.from.getTime() - d.getTime()) /
+            (1000 * 60 * 60 * 24);
+        }
+        return (d.getTime() - expectedDateWindow.to.getTime()) /
+          (1000 * 60 * 60 * 24);
+      };
+
+      const origScore = score(invoiceDate);
+      const swapScore = swapped ? score(swapped) : Infinity;
+
+      // If the swap is strictly better (lower score) AND the gap is
+      // meaningful (>7 days to avoid flipping over small drift), use it.
+      if (swapped && swapScore + 7 < origScore) {
+        this.logger.warn(
+          `Invoice date swap: ${invoiceDate.toISOString().slice(0, 10)} (score ${origScore.toFixed(0)}d) → ${swapped.toISOString().slice(0, 10)} (score ${swapScore.toFixed(0)}d). Swap fits the expected window better.`,
+        );
+        invoiceDate = swapped;
+      } else if (invoiceDate > today) {
+        // Even without a clear win from the cycle check, future dates
+        // are still invalid. Swap if it lands anywhere in the past.
+        if (swapped && swapped <= today) {
+          this.logger.warn(
+            `Invoice date was in the future (${invoiceDate.toISOString().slice(0, 10)}) — swapped to ${swapped.toISOString().slice(0, 10)}`,
+          );
+          invoiceDate = swapped;
+        }
+      }
+    }
     const rawTotal = typeof parsed.total === 'number' ? parsed.total : null;
     const rawSubtotal = typeof parsed.subtotal === 'number' ? parsed.subtotal : null;
     const rawVat = typeof parsed.vat === 'number' ? parsed.vat : null;

@@ -198,13 +198,40 @@ export class InvoiceParserService {
         const match = line.match(pattern);
         if (!match) continue;
 
-        const date = this.parseMatchedDate(pattern, match);
-        if (date && !isNaN(date.getTime())) {
-          // Sanity check: invoices aren't from before 2000 or in the future.
-          const year = date.getFullYear();
-          if (year >= 2000 && year <= new Date().getFullYear() + 1) {
-            return date;
+        let date = this.parseMatchedDate(pattern, match);
+        if (!date || isNaN(date.getTime())) continue;
+
+        // Future-date swap: if the parsed date lands AFTER today, the
+        // underlying slash format was probably MM/DD (US) printed by a
+        // US-based vendor. Try swapping day and month. If that lands
+        // in a sensible past window, use it. Receipts should never be
+        // dated in the future.
+        const today = new Date();
+        today.setHours(23, 59, 59, 999);
+        if (date > today) {
+          const day = date.getDate();
+          const month = date.getMonth(); // 0-indexed
+          if (day <= 12) {
+            const swapped = new Date(
+              date.getFullYear(),
+              day - 1,
+              month + 1,
+            );
+            const twoYearsAgo = new Date();
+            twoYearsAgo.setFullYear(twoYearsAgo.getFullYear() - 2);
+            if (swapped <= today && swapped >= twoYearsAgo) {
+              this.logger.warn(
+                `Regex parser: future date ${date.toISOString().slice(0, 10)} swapped DD/MM to ${swapped.toISOString().slice(0, 10)}`,
+              );
+              date = swapped;
+            }
           }
+        }
+
+        // Sanity check: invoices aren't from before 2000 or in the future.
+        const year = date.getFullYear();
+        if (year >= 2000 && year <= new Date().getFullYear() + 1 && date <= today) {
+          return date;
         }
       }
     }

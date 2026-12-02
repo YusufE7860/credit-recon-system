@@ -158,6 +158,52 @@ export class InvoicesService {
     private recon: ReconciliationService,
   ) {}
 
+  // Compute the active statement cycle. Used as context for the AI
+  // extractor so it knows which date window to expect the invoice in,
+  // which dramatically improves DD/MM vs MM/DD disambiguation.
+  //
+  // Strategy:
+  //   1. Pick the newest COMPLETED statement with a periodStart/End.
+  //   2. The window is that statement's period, widened by 14 days
+  //      on both sides. The padding allows for receipts uploaded
+  //      a few days after the cycle closes, or back-dated refunds.
+  //   3. If no statement exists yet, fall back to [today - 45 days, today].
+  //
+  // Returning null means "no reliable window" — the AI just uses its
+  // normal SA default without the extra hint.
+  private async getActiveStatementWindow(): Promise<
+    { from: Date; to: Date } | null
+  > {
+    try {
+      const latest = await this.prisma.statement.findFirst({
+        where: {
+          status: 'COMPLETED',
+          periodStart: { not: null },
+          periodEnd: { not: null },
+        },
+        orderBy: { periodEnd: 'desc' },
+        select: { periodStart: true, periodEnd: true },
+      });
+      if (latest && latest.periodStart && latest.periodEnd) {
+        const from = new Date(latest.periodStart);
+        from.setDate(from.getDate() - 14);
+        const to = new Date(latest.periodEnd);
+        to.setDate(to.getDate() + 14);
+        return { from, to };
+      }
+      // No statement ever uploaded — fall back to "recent".
+      const to = new Date();
+      const from = new Date();
+      from.setDate(from.getDate() - 45);
+      return { from, to };
+    } catch (err) {
+      this.logger.warn(
+        `getActiveStatementWindow failed, no window will be sent to AI: ${(err as Error).message}`,
+      );
+      return null;
+    }
+  }
+
   // List visible invoices.
   //   USER       → only their own (userId = currentUser.sub)
   //   REPORTING  → all
@@ -341,7 +387,15 @@ export class InvoicesService {
       this.aiExtractor.canExtract(file.mimetype)
     ) {
       try {
-        const ai = await this.aiExtractor.extract(file.path, file.mimetype);
+        // Fetch the active statement cycle to pass as context — tells
+        // the AI which window to expect the invoice date in. Hugely
+        // reduces DD/MM vs MM/DD ambiguity errors.
+        const expectedDateWindow = await this.getActiveStatementWindow();
+        const ai = await this.aiExtractor.extract(
+          file.path,
+          file.mimetype,
+          expectedDateWindow,
+        );
         ocrText = ai.rawText;
         ocrConfidence = ai.confidence;
         parsedSupplier = ai.supplier;
@@ -397,8 +451,33 @@ export class InvoicesService {
     }
 
     // ---- Step 2: Decide requiresReview ----
+    // Three triggers:
+    //   1) Low OCR confidence
+    //   2) Any critical field missing
+    //   3) Parsed date falls outside the active cycle window by more
+    //      than ~2 weeks — likely a DD/MM mis-read that even the
+    //      swap heuristic couldn't fix. Flagging it surfaces the
+    //      invoice for admin attention instead of silently importing
+    //      a wrong date.
+    let dateOutsideCycle = false;
+    try {
+      const cycleWindow = await this.getActiveStatementWindow();
+      if (cycleWindow && parsedInvoiceDate) {
+        if (
+          parsedInvoiceDate < cycleWindow.from ||
+          parsedInvoiceDate > cycleWindow.to
+        ) {
+          dateOutsideCycle = true;
+          this.logger.warn(
+            `Invoice date ${parsedInvoiceDate.toISOString().slice(0, 10)} falls outside active cycle window ${cycleWindow.from.toISOString().slice(0, 10)}..${cycleWindow.to.toISOString().slice(0, 10)} — flagging for review`,
+          );
+        }
+      }
+    } catch { /* non-fatal */ }
     const requiresReview =
-      ocrConfidence < OCR_CONFIDENCE_THRESHOLD || !criticalFieldsFound;
+      ocrConfidence < OCR_CONFIDENCE_THRESHOLD ||
+      !criticalFieldsFound ||
+      dateOutsideCycle;
 
     // ---- Step 3: Resolve final field values ----
     // Precedence: manual meta > OCR result > placeholder/zero.
@@ -658,7 +737,12 @@ export class InvoicesService {
 
     if (mt && this.aiExtractor.isAvailable() && this.aiExtractor.canExtract(mt)) {
       try {
-        const ai = await this.aiExtractor.extract(absolutePath, mt);
+        const expectedDateWindow = await this.getActiveStatementWindow();
+        const ai = await this.aiExtractor.extract(
+          absolutePath,
+          mt,
+          expectedDateWindow,
+        );
         extracted = ai;
       } catch (err) {
         this.logger.warn(
